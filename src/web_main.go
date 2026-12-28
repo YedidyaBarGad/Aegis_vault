@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/YedidyaBarGad/Aegis_vault/auth"
+	"github.com/YedidyaBarGad/Aegis_vault/crypto"
 	"github.com/YedidyaBarGad/Aegis_vault/models"
 	"github.com/YedidyaBarGad/Aegis_vault/storage"
 	"github.com/YedidyaBarGad/Aegis_vault/util"
@@ -110,11 +111,16 @@ func init() {
 
 // generateJWT creates a new signed JWT for the user.
 func generateJWT(username string, vaultPW []byte, userVaultPath string) (string, error) {
+	// A JWT is signed, not encrypted: anyone holding the cookie can read its claims.
+	encryptedPW, err := crypto.Encrypt(vaultPW, jwtSecretKey)
+	if err != nil {
+		return "", err
+	}
 	expirationTime := time.Now().Add(24 * time.Hour)
 	claims := &AuthClaims{
 		Username:  username,
 		VaultPath: userVaultPath,
-		VaultPW:   string(vaultPW),
+		VaultPW:   string(encryptedPW),
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(expirationTime),
 		},
@@ -154,6 +160,12 @@ func parseJWT(r *http.Request) (*AuthClaims, error) {
 	if !token.Valid {
 		return nil, fmt.Errorf("token is not valid")
 	}
+
+	vaultPW, err := crypto.Decrypt(claims.VaultPW, jwtSecretKey)
+	if err != nil {
+		return nil, fmt.Errorf("invalid token: %w", err)
+	}
+	claims.VaultPW = string(vaultPW)
 
 	return claims, nil
 }

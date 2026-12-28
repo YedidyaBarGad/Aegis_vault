@@ -3,12 +3,11 @@ package crypto
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"math/rand"
-	"time"
 
 	"golang.org/x/crypto/scrypt"
 )
@@ -21,11 +20,8 @@ func GenerateRandomBytes(length int) ([]byte, error) {
 	}
 
 	bytes := make([]byte, length)
-	for i := range bytes {
-		// Seed the random number generator with the current time
-		rand.New(rand.NewSource((time.Now().UnixNano())))
-		// Generate a random byte
-		bytes[i] = byte(rand.Intn(256)) // rand.Intn(256) gives a value between 0 and 255
+	if _, err := rand.Read(bytes); err != nil {
+		return nil, fmt.Errorf("failed to read random bytes: %v", err)
 	}
 	return bytes, nil
 }

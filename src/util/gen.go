@@ -2,12 +2,12 @@ package util
 
 import (
 	"bufio"
+	"crypto/rand"
 	"encoding/base64"
 	"fmt"
-	"math/rand"
+	"math/big"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/YedidyaBarGad/Aegis_vault/models"
 )
@@ -28,9 +28,12 @@ func GeneratePassword(length int) string {
 	allChars := lowercase + uppercase + digits + special
 	password := make([]byte, length)
 
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	for i := range password {
-		password[i] = allChars[r.Intn(len(allChars))]
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(allChars))))
+		if err != nil {
+			panic(err) // never fall back to a guessable password
+		}
+		password[i] = allChars[n.Int64()]
 	}
 
 	return string(password)
