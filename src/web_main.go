@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -186,8 +187,25 @@ func getSessionFromRequest(r *http.Request) *Session {
 	return r.Context().Value(sessionContextKey{}).(*Session)
 }
 
+// clientAddress returns the address that a client's attempts are counted under.
+// CLIENT_IP_HEADER names the header in which a proxy passes the real address. Only set it
+// if the proxy refuses or replaces a header sent by the client, or the address can be faked.
+func clientAddress(r *http.Request) string {
+	ip, err := netip.ParseAddr(r.Header.Get(os.Getenv("CLIENT_IP_HEADER")))
+	if err != nil {
+		remote, _ := netip.ParseAddrPort(r.RemoteAddr)
+		ip = remote.Addr()
+	}
+	ip = ip.Unmap()
+	if ip.Is6() {
+		// One IPv6 customer controls at least a /64, so single addresses would not limit anything
+		network, _ := ip.Prefix(64)
+		return network.String()
+	}
+	return ip.String()
+}
+
 // limitAttempts limits form submissions per client address, to slow down password guessing.
-// shortcut: clients behind one proxy share a limit, use the forwarded address if that becomes a problem.
 func limitAttempts(next http.HandlerFunc) http.HandlerFunc {
 	var mu sync.Mutex
 	var windowEnd time.Time
@@ -195,7 +213,7 @@ func limitAttempts(next http.HandlerFunc) http.HandlerFunc {
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
-			addr, _, _ := net.SplitHostPort(r.RemoteAddr)
+			addr := clientAddress(r)
 			mu.Lock()
 			if now := time.Now(); now.After(windowEnd) {
 				clear(attempts)

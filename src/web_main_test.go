@@ -137,4 +137,32 @@ func TestLoginAttemptsAreLimited(t *testing.T) {
 			t.Errorf("Attempt %d: got status %d", i+1, response.StatusCode)
 		}
 	}
+
+	// A client must not escape the limit with a faked header, but a configured proxy header separates clients
+	for _, header := range []string{"", "CF-Connecting-IP"} {
+		t.Setenv("CLIENT_IP_HEADER", header)
+		response, _ := send(t, "POST", server+"/login", "", nil, "CF-Connecting-IP", "192.0.2.1")
+		if blocked := response.StatusCode == http.StatusTooManyRequests; blocked != (header == "") {
+			t.Errorf("CLIENT_IP_HEADER=%q: got status %d", header, response.StatusCode)
+		}
+	}
+}
+
+func TestClientAddress(t *testing.T) {
+	t.Setenv("CLIENT_IP_HEADER", "CF-Connecting-IP")
+	for sent, want := range map[string]string{
+		"192.0.2.1":            "192.0.2.1",
+		"::ffff:192.0.2.1":     "192.0.2.1",
+		"2001:db8:1:2:3:4:5:6": "2001:db8:1:2::/64",
+		"2001:db8:1:2::9":      "2001:db8:1:2::/64",
+		"":                     "10.0.0.1",
+		"nonsense":             "10.0.0.1",
+	} {
+		r := httptest.NewRequest("POST", "/login", nil)
+		r.RemoteAddr = "10.0.0.1:1234"
+		r.Header.Set("CF-Connecting-IP", sent)
+		if got := clientAddress(r); got != want {
+			t.Errorf("clientAddress with header %q: got %q, want %q", sent, got, want)
+		}
+	}
 }

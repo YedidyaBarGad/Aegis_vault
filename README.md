@@ -59,6 +59,16 @@
 
 The Web UI only accepts connections from your own computer. To open it to a network, set `LISTEN_HOST=0.0.0.0` (or change the `-p` address for Docker) and put it behind an HTTPS proxy.
 
+**On a hosting service such as Render**, set these environment variables:
+
+| Variable                    | Value                                                                                     |
+| --------------------------- | ----------------------------------------------------------------------------------------- |
+| `USERS_FILE_ENCRYPTION_KEY` | The key from your `.env`. Without it a new deploy cannot open existing data.              |
+| `CLIENT_IP_HEADER`          | The header with the visitor's real address, so that visitors do not share one login limit. On Render: `CF-Connecting-IP`. Only name a header that visitors cannot fake. |
+| `LISTEN_HOST`               | `0.0.0.0`. The Docker image already sets this.                                            |
+
+Keep `users_data` on a persistent disk, or every deploy starts empty.
+
 -----
 
 
