@@ -1,6 +1,6 @@
 # 🔐 Aegis vault — Secure CLI & Web Password Manager in Go
 
-[![Go Version](https://img.shields.io/badge/go-1.24+-brightgreen)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/go-1.26+-brightgreen)](https://golang.org)
 [![Build](https://img.shields.io/badge/build-passing-brightgreen)]()
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-blue)]()
 
@@ -46,6 +46,28 @@
     # Build the Web UI executable (e.g., Aegis_vault on Linux/macOS, Aegis_vault.exe on Windows)
     go build -tags web -o Aegis_vault web_main.go
     ```
+
+3.  **Or run the Web UI with Docker:**
+
+    ```bash
+    # Create the encryption key once, and keep .env safe: without it your data cannot be opened
+    test -f .env || echo "USERS_FILE_ENCRYPTION_KEY=$(openssl rand -base64 32)" > .env
+
+    docker build -t aegis-vault src
+    docker run --env-file .env -v aegis_data:/app/users_data -p 127.0.0.1:8080:8080 aegis-vault
+    ```
+
+The Web UI only accepts connections from your own computer. To open it to a network, set `LISTEN_HOST=0.0.0.0` (or change the `-p` address for Docker) and put it behind an HTTPS proxy.
+
+**On a hosting service such as Render**, set these environment variables:
+
+| Variable                    | Value                                                                                     |
+| --------------------------- | ----------------------------------------------------------------------------------------- |
+| `USERS_FILE_ENCRYPTION_KEY` | The key from your `.env`. Without it a new deploy cannot open existing data.              |
+| `CLIENT_IP_HEADER`          | The header with the visitor's real address, so that visitors do not share one login limit. On Render: `CF-Connecting-IP`. Only name a header that visitors cannot fake. |
+| `LISTEN_HOST`               | `0.0.0.0`. The Docker image already sets this.                                            |
+
+Keep `users_data` on a persistent disk, or every deploy starts empty.
 
 -----
 
@@ -102,7 +124,7 @@ Aegis_vault/
 
 ## ✅ Requirements
 
-  * Go 1.24+
+  * Go 1.26+
   * Compatible with macOS, Linux, and Windows
 
 -----

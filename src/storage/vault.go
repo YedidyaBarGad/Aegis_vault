@@ -26,16 +26,26 @@ func SaveVault(path string, creds []models.Credential, password []byte) error {
 	}
 
 	// Write the encrypted data to the vault file
-	file, err := os.Create(path)
-	if err != nil {
-		return fmt.Errorf("failed to create vault file: %v", err)
-	}
-	defer file.Close()
-
-	if _, err := file.Write(encryptedData); err != nil {
+	if err := models.WriteFileAtomic(path, encryptedData); err != nil {
 		return fmt.Errorf("failed to write to vault file: %v", err)
 	}
 
+	return nil
+}
+
+// CreateVault creates an empty vault. It never overwrites a file: two usernames can map to the same vault path.
+// The error wraps fs.ErrExist if the file is already there.
+func CreateVault(path string, password []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("failed to create vault file: %w", err)
+	}
+	file.Close()
+
+	if err := SaveVault(path, []models.Credential{}, password); err != nil {
+		os.Remove(path)
+		return err
+	}
 	return nil
 }
 

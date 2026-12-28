@@ -1,9 +1,12 @@
 package storage
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/YedidyaBarGad/Aegis_vault/models"
@@ -67,5 +70,31 @@ func TestGetVaultPath(t *testing.T) {
 	expectedPath := filepath.Join(vaultDir, "ae5deb822e_vault.json")
 	if path := GetVaultPath(username, vaultDir); path != expectedPath {
 		t.Errorf("GetVaultPath returned incorrect path: got %s, want %s", path, expectedPath)
+	}
+}
+
+func TestVaultFileIsNeverOverwrittenInPlace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vault.json")
+	password := []byte("testpassword")
+	if err := CreateVault(path, password); err != nil {
+		t.Fatalf("CreateVault failed: %v", err)
+	}
+	if err := CreateVault(path, password); !errors.Is(err, fs.ErrExist) {
+		t.Errorf("CreateVault should have refused to overwrite a vault, got: %v", err)
+	}
+	if info, err := os.Stat(path); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
+		t.Errorf("Vault should be readable by its owner only: %v, %v", info, err)
+	}
+
+	// Rewriting the file in place would lose the vault if the write fails half way
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveVault(path, []models.Credential{}, password); err != nil {
+		t.Fatalf("SaveVault failed: %v", err)
+	}
+	if after, err := os.Stat(path); err != nil || os.SameFile(before, after) {
+		t.Errorf("SaveVault should have replaced the file, but it rewrote it in place (%v)", err)
 	}
 }

@@ -28,7 +28,7 @@ func TestDeriveKey(t *testing.T) {
 	salt := []byte("testsalt")
 
 	// Test with valid inputs
-	key, err := DeriveKey(password, salt)
+	key, err := DeriveKey(password, salt, v2Parallelism)
 	if err != nil {
 		t.Errorf("DeriveKey with valid inputs failed: %v", err)
 	}
@@ -37,13 +37,13 @@ func TestDeriveKey(t *testing.T) {
 	}
 
 	// Test with empty password
-	_, err = DeriveKey([]byte{}, salt)
+	_, err = DeriveKey([]byte{}, salt, v2Parallelism)
 	if err == nil {
 		t.Error("DeriveKey with empty password should have failed, but it didn't")
 	}
 
 	// Test with empty salt
-	_, err = DeriveKey(password, []byte{})
+	_, err = DeriveKey(password, []byte{}, v2Parallelism)
 	if err == nil {
 		t.Error("DeriveKey with empty salt should have failed, but it didn't")
 	}
@@ -74,6 +74,15 @@ func TestEncryptDecrypt(t *testing.T) {
 	_, err = Decrypt(string(encryptedData), []byte("wrongpassword"))
 	if err == nil {
 		t.Error("Decrypt with incorrect password should have failed, but it didn't")
+	}
+}
+
+func TestDecryptLegacyData(t *testing.T) {
+	// Written before the v2 prefix existed
+	const legacy = "9WfSpFIUjhoG+DUg6OdT/zOSLtt18O2qKJja52D5aExtAatjLh1OrSC22O/aAPSQcMo0/w=="
+	data, err := Decrypt(legacy, []byte("testpassword"))
+	if err != nil || string(data) != "testdata" {
+		t.Errorf("Decrypt of legacy data failed: got %q, %v", data, err)
 	}
 }
 

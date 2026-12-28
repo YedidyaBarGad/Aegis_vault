@@ -1,5 +1,5 @@
 # Stage 1: The Build Stage
-FROM golang:1.24-alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 # Set the working directory inside the container.
 WORKDIR /app
@@ -36,6 +36,9 @@ COPY --from=builder /app/main .
 
 # Copy the templates directory from the builder stage.
 COPY --from=builder /app/templates ./templates
+
+# Inside a container the server must accept connections from outside it.
+ENV LISTEN_HOST=0.0.0.0
 
 # Expose the port on which the application will listen.
 EXPOSE 8080
