@@ -3,7 +3,10 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -22,9 +25,13 @@ var allUsers *models.Users
 
 func init() {
 	// Ensure users data directory exists
-	if err := os.MkdirAll(usersDir, 0755); err != nil {
+	if err := os.MkdirAll(usersDir, 0700); err != nil {
 		fmt.Printf("Failed to create users data directory: %v\n", err)
 		os.Exit(1)
+	}
+	// Directories made by older versions were readable by everyone
+	if err := os.Chmod(usersDir, 0700); err != nil {
+		fmt.Printf("Warning: could not make %s private: %v\n", usersDir, err)
 	}
 
 	// Ensure .env file exists and load environment variables
@@ -32,15 +39,13 @@ func init() {
 	godotenv.Load()
 
 	// Load existing users or initialize empty users list
+	// Never continue with an empty list after an error: the next save would overwrite the real one
 	loadedUsers, err := models.LoadUsers(allUsersPath)
-	if err != nil || loadedUsers == nil {
-		allUsers = &models.Users{
-			Number: 0,
-			Users:  []models.User{},
-		}
-	} else {
-		allUsers = loadedUsers
+	if err != nil {
+		fmt.Printf("Failed to load %s: %v\nIf .env was lost or replaced, restore the original file.\n", allUsersPath, err)
+		os.Exit(1)
 	}
+	allUsers = loadedUsers
 }
 
 // handleAdd prompts the user for site, username, and password, and adds a new credential
@@ -181,12 +186,14 @@ func handleInit(username string) ([]models.Credential, []byte, error) {
 
 	// Initialize the vault file (it will be empty)
 	creds := []models.Credential{}
-	if err := storage.SaveVault(userVaultPath, creds, password); err != nil {
+	if err := storage.CreateVault(userVaultPath, password); errors.Is(err, fs.ErrExist) {
+		return nil, nil, fmt.Errorf("a vault file for '%s' already exists at %s", username, userVaultPath)
+	} else if err != nil {
 		return nil, nil, fmt.Errorf("failed to initialize vault: %v", err)
 	}
 
 	// Add the user to the central users list
-	if err := models.AddUser(username, string(hashedPassword), userVaultFileName, allUsersPath, allUsers); err != nil {
+	if err := models.AddUser(username, string(hashedPassword), userVaultFileName, allUsersPath); err != nil {
 		// If adding the user fails, try to clean up the created vault file to avoid orphaned data.
 		os.Remove(userVaultPath)
 		return nil, nil, fmt.Errorf("failed to save new user: %v", err)
@@ -197,7 +204,7 @@ func handleInit(username string) ([]models.Credential, []byte, error) {
 }
 
 // handleChangePW handles password changes for CLI users
-func handleChangePW(creds []models.Credential, username string) error {
+func handleChangePW(username string) error {
 	// Prompt for old password
 	oldPassword, err := auth.ReadPasswordPrompt("Enter current master password: ")
 	if err != nil {
@@ -235,28 +242,43 @@ func handleChangePW(creds []models.Credential, username string) error {
 		return fmt.Errorf("failed to hash new password: %v", err)
 	}
 
-	// Update user's password hash in users list
+	// Reload both files: the web server may have changed them while the user was typing
+	allUsers, err = models.LoadUsers(allUsersPath)
+	if err != nil {
+		return fmt.Errorf("failed to load user data: %v", err)
+	}
 	user, err := models.FindUser(username, allUsers)
 	if err != nil || user == nil {
 		return fmt.Errorf("user not found: %v", err)
 	}
+	userVaultPath := filepath.Join(usersDir, user.VaultFileName)
+	creds, err := storage.LoadVault(userVaultPath, oldPassword)
+	if err != nil {
+		return fmt.Errorf("failed to load vault: %v", err)
+	}
 
 	// Update password hash in the users list
-	for i, u := range allUsers.Users {
-		if u.Username == username {
-			allUsers.Users[i].Password = string(hashedPassword)
-			break
+	setHash := func(hash string) error {
+		for i, u := range allUsers.Users {
+			if u.Username == username {
+				allUsers.Users[i].Password = hash
+				break
+			}
 		}
+		return models.SaveUsers(allUsersPath, allUsers)
 	}
 
 	// Save updated users list
-	if err := models.SaveUsers(allUsersPath, allUsers); err != nil {
+	if err := setHash(string(hashedPassword)); err != nil {
 		return fmt.Errorf("failed to save updated user data: %v", err)
 	}
 
 	// Re-encrypt vault with new password
-	userVaultPath := filepath.Join(usersDir, user.VaultFileName)
 	if err := storage.SaveVault(userVaultPath, creds, newPassword); err != nil {
+		// The vault still needs the old password, so the login must accept it too
+		if undoErr := setHash(user.Password); undoErr != nil {
+			return fmt.Errorf("failed to re-encrypt vault (%v) and to restore the old password: %v", err, undoErr)
+		}
 		return fmt.Errorf("failed to re-encrypt vault with new password: %v", err)
 	}
 
@@ -301,6 +323,7 @@ func main() {
 	vaultPath := filepath.Join(usersDir, user.VaultFileName)
 
 	// Load vault
+	vaultBefore, _ := os.ReadFile(vaultPath)
 	creds, err := storage.LoadVault(vaultPath, password)
 	if err != nil {
 		fmt.Println("Error loading vault:", err)
@@ -320,7 +343,7 @@ func main() {
 	case "list":
 		util.PrintCredentials(creds)
 	case "setPW":
-		err = handleChangePW(creds, username)
+		err = handleChangePW(username)
 		if err == nil {
 			// If password change was successful, we need to reload with new password
 			newPassword, readErr := auth.ReadPasswordPrompt("Re-enter new master password to continue: ")
@@ -348,6 +371,10 @@ func main() {
 
 	// Save only for modifying commands
 	if command == "add" || command == "delete" || command == "update" {
+		if vaultNow, _ := os.ReadFile(vaultPath); !bytes.Equal(vaultBefore, vaultNow) {
+			fmt.Println("Error: the vault was changed by another program in the meantime. Nothing was saved, please try again.")
+			return
+		}
 		if err := storage.SaveVault(vaultPath, creds, password); err != nil {
 			fmt.Println("Error saving vault:", err)
 		} else {

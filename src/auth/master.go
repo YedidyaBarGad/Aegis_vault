@@ -78,6 +78,9 @@ func VerifyMasterPassword(path string, password []byte) error {
 	return nil
 }
 
+// unknownUserHash is compared for unknown usernames, so the response time does not reveal which usernames exist.
+const unknownUserHash = "$2a$10$Gu/bf6SToIq9jPkiwwAIQuLHMHSIkYlHngpimk4mYlqCS/9eK3UMK"
+
 // authenticateUser checks if the provided username and password match any user in the users list.
 func AuthenticateUser(username, password string, users *models.Users) bool {
 	user, err := models.FindUser(username, users)
@@ -86,6 +89,7 @@ func AuthenticateUser(username, password string, users *models.Users) bool {
 		return false
 	}
 	if user == nil {
+		bcrypt.CompareHashAndPassword([]byte(unknownUserHash), []byte(password))
 		fmt.Printf("User %s not found.\n", username)
 		return false
 	}

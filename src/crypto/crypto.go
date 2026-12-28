@@ -8,8 +8,16 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"strings"
 
 	"golang.org/x/crypto/scrypt"
+)
+
+// v2Prefix marks data encrypted with the current scrypt cost. Older data has no prefix and used parallelism 1.
+const (
+	v2Prefix          = "v2:"
+	v2Parallelism     = 5
+	legacyParallelism = 1
 )
 
 // GenerateRandomBytes generates a slice of random bytes of the specified length. Used for nonces and salt.
@@ -28,13 +36,13 @@ func GenerateRandomBytes(length int) ([]byte, error) {
 
 // DeriveKey derives a key from the given password and salt using the scrypt algorithm.
 // It returns the derived key or an error if the password or salt is empty.
-func DeriveKey(password, salt []byte) ([]byte, error) {
+func DeriveKey(password, salt []byte, parallelism int) ([]byte, error) {
 	if len(password) == 0 || len(salt) == 0 {
 		return nil, fmt.Errorf("password and salt must not be empty")
 	}
 
 	// Use scrypt to derive a key from the password and salt
-	key, err := scrypt.Key(password, salt, 16384, 8, 1, 32)
+	key, err := scrypt.Key(password, salt, 16384, 8, parallelism, 32)
 	if err != nil {
 		return nil, fmt.Errorf("failed to derive key: %v", err)
 	}
@@ -43,7 +51,7 @@ func DeriveKey(password, salt []byte) ([]byte, error) {
 }
 
 // Encrypt encrypts the given data using the provided password.
-// It generates a random salt and nonce, derives a key from the password, and returns the encrypted data as a base64 string.
+// It generates a random salt and nonce, derives a key from the password, and returns the encrypted data as a prefixed base64 string.
 func Encrypt(data, password []byte) ([]byte, error) {
 	// Generate a random salt for key derivation
 	salt, err := GenerateRandomBytes(16)
@@ -57,7 +65,7 @@ func Encrypt(data, password []byte) ([]byte, error) {
 	}
 
 	// Derive a key from the password and salt
-	key, err := DeriveKey(password, salt)
+	key, err := DeriveKey(password, salt, v2Parallelism)
 	if err != nil {
 		return nil, fmt.Errorf("failed to derive key: %v", err)
 	}
@@ -85,12 +93,18 @@ func Encrypt(data, password []byte) ([]byte, error) {
 	sealedData = append(sealedData, ciphertext...)
 	encryptedData := make([]byte, base64.StdEncoding.EncodedLen(len(sealedData)))
 	base64.StdEncoding.Encode(encryptedData, sealedData)
-	return encryptedData, nil
+	return append([]byte(v2Prefix), encryptedData...), nil
 }
 
 // Decrypt decrypts the given base64 encoded encrypted data using the provided password.
 // It returns the decrypted data or an error if decryption fails.
 func Decrypt(encryptedData string, password []byte) ([]byte, error) {
+	parallelism := legacyParallelism
+	encryptedData, isV2 := strings.CutPrefix(encryptedData, v2Prefix)
+	if isV2 {
+		parallelism = v2Parallelism
+	}
+
 	// Decode the base64 encoded encrypted data
 	sealedData, err := base64.StdEncoding.DecodeString(encryptedData)
 	if err != nil {
@@ -106,7 +120,7 @@ func Decrypt(encryptedData string, password []byte) ([]byte, error) {
 	ciphertext := sealedData[28:]
 
 	// Derive the key from the password and salt
-	key, err := DeriveKey(password, salt)
+	key, err := DeriveKey(password, salt, parallelism)
 	if err != nil {
 		return nil, fmt.Errorf("failed to derive key: %v", err)
 	}

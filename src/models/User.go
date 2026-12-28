@@ -2,12 +2,17 @@ package models
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/YedidyaBarGad/Aegis_vault/crypto"
 )
+
+// ErrUserExists is returned by AddUser when the username is taken.
+var ErrUserExists = errors.New("username already exists")
 
 // User represents a user in the system.
 type User struct {
@@ -67,11 +72,33 @@ func SaveUsers(filename string, users *Users) error {
 	if err != nil {
 		return fmt.Errorf("error encrypting users data: %v", err)
 	}
-	err = os.WriteFile(filename, encriptedData, 0644)
+	err = WriteFileAtomic(filename, encriptedData)
 	if err != nil {
 		return fmt.Errorf("error writing users file: %v", err)
 	}
 	return nil
+}
+
+// WriteFileAtomic replaces the file in one step, so a failed write never destroys the old content.
+// The new file is readable by its owner only.
+func WriteFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // does nothing once the file is renamed
+
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // FindUser searches for a user by username and returns the User object if found, or nil if not found.
@@ -88,12 +115,21 @@ func FindUser(username string, allUsers *Users) (*User, error) {
 	return nil, nil
 }
 
-// AddUser adds a new user to the users list and saves it to the file.
-// It returns an error if the user already exists or if there is an issue saving the file
-func AddUser(username, password, vaultFileName, path string, users *Users) error {
+// AddUser adds a new user to the users file.
+// It reads the file first, because the CLI or the web server may have changed it.
+// It returns ErrUserExists if the user already exists, or an error if there is an issue saving the file.
+func AddUser(username, password, vaultFileName, path string) error {
+	users, err := LoadUsers(path)
+	if err != nil {
+		return err
+	}
 	// Check if the user already exists
-	if _, err := FindUser(username, users); err != nil {
+	user, err := FindUser(username, users)
+	if err != nil {
 		return fmt.Errorf("error checking for existing user: %v", err)
+	}
+	if user != nil {
+		return ErrUserExists
 	}
 
 	// Add the new user

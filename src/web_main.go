@@ -3,10 +3,15 @@
 package main
 
 import (
+	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
+	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,14 +19,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/YedidyaBarGad/Aegis_vault/auth"
-	"github.com/YedidyaBarGad/Aegis_vault/crypto"
 	"github.com/YedidyaBarGad/Aegis_vault/models"
 	"github.com/YedidyaBarGad/Aegis_vault/storage"
 	"github.com/YedidyaBarGad/Aegis_vault/util"
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/mux"
 	"github.com/joho/godotenv"
 	"github.com/skratchdot/open-golang/open"
@@ -31,21 +35,24 @@ import (
 // Aegis Vault
 const usersDir = "users_data"
 const allUsersPath = "users_data/users.json"
-const jwtCookieName = "session_token"
+const sessionCookieName = "session_token"
+const sessionLifetime = 24 * time.Hour
+const maxUsernameLength = 64
+const maxRequestBytes = 64 << 10
+const maxAttemptsPerMinute = 10
 
 var (
-	templates    *template.Template
-	allUsers     *models.Users
-	jwtSecretKey []byte // The secret key for signing JWTs
+	templates *template.Template
+
+	// storeMu covers every load-change-save of a vault or the users file, so that no change is lost.
+	storeMu sync.Mutex
+
+	// sessions maps the random cookie value to the session. The master password never leaves the server.
+	sessionsMu sync.Mutex
+	sessions   = map[string]*Session{}
 )
 
-// AuthClaims represents the JWT claims
-type AuthClaims struct {
-	Username  string `json:"username"`
-	VaultPath string `json:"vaultPath"`
-	VaultPW   string `json:"vaultPW"`
-	jwt.RegisteredClaims
-}
+type sessionContextKey struct{}
 
 // PageData is the data structure used to pass data to templates
 type PageData struct {
@@ -59,8 +66,8 @@ type PageData struct {
 type Session struct {
 	Username  string
 	VaultPW   []byte
-	UserCreds []models.Credential
 	VaultPath string
+	Expires   time.Time
 }
 
 func init() {
@@ -78,96 +85,69 @@ func init() {
 	log.Println("Templates loaded.")
 
 	// Ensure users data directory exists
-	if err := os.MkdirAll(usersDir, 0755); err != nil {
+	if err := os.MkdirAll(usersDir, 0700); err != nil {
 		log.Fatalf("Failed to create users data directory: %v", err)
+	}
+	// Directories made by older versions were readable by everyone
+	if err := os.Chmod(usersDir, 0700); err != nil {
+		log.Printf("Warning: could not make %s private: %v", usersDir, err)
 	}
 
 	// Ensure .env file exists and load environment variables
 	util.EnsureEnvFileExists()
 	godotenv.Load()
-	secretKey := os.Getenv("JWT_SECRET_KEY")
-	if secretKey == "" {
-		log.Fatal("JWT_SECRET_KEY environment variable is not set.")
-	}
-	log.Printf("Using JWT_SECRET_KEY (length: %d)...\n", len(secretKey))
-	jwtSecretKey = []byte(os.Getenv("JWT_SECRET_KEY"))
-	if len(jwtSecretKey) == 0 {
-		log.Fatal("JWT_SECRET_KEY environment variable is not set or is empty.")
-	}
 
-	// Load existing users or initialize empty users list
-	loadedUsers, err := models.LoadUsers(allUsersPath)
-	if err != nil || loadedUsers == nil {
-		log.Printf("No existing users found or error loading users: %v", err)
-		allUsers = &models.Users{
-			Number: 0,
-			Users:  []models.User{},
-		}
-	} else {
-		allUsers = loadedUsers
-		log.Printf("Loaded %d users from %s.", allUsers.Number, allUsersPath)
+	// Never continue with an empty list after an error: the next registration would overwrite the real one
+	users, err := models.LoadUsers(allUsersPath)
+	if err != nil {
+		log.Fatalf("Failed to load %s: %v. If .env was lost or replaced, restore the original file.", allUsersPath, err)
 	}
+	log.Printf("Loaded %d users from %s.", users.Number, allUsersPath)
 }
 
-// generateJWT creates a new signed JWT for the user.
-func generateJWT(username string, vaultPW []byte, userVaultPath string) (string, error) {
-	// A JWT is signed, not encrypted: anyone holding the cookie can read its claims.
-	encryptedPW, err := crypto.Encrypt(vaultPW, jwtSecretKey)
-	if err != nil {
-		return "", err
-	}
-	expirationTime := time.Now().Add(24 * time.Hour)
-	claims := &AuthClaims{
-		Username:  username,
-		VaultPath: userVaultPath,
-		VaultPW:   string(encryptedPW),
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(expirationTime),
-		},
-	}
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenString, err := token.SignedString(jwtSecretKey)
-	if err != nil {
-		return "", err
-	}
-	return tokenString, nil
-}
-
-// parseJWT validates and parses the JWT from the request cookie.
-func parseJWT(r *http.Request) (*AuthClaims, error) {
-	cookie, err := r.Cookie(jwtCookieName)
-	if err != nil {
-		if err == http.ErrNoCookie {
-			return nil, fmt.Errorf("no session cookie found")
-		}
-		return nil, fmt.Errorf("error getting cookie: %w", err)
-	}
-
-	tokenString := cookie.Value
-	claims := &AuthClaims{}
-
-	// parse and validate the token
-	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return jwtSecretKey, nil
+// setSessionCookie sends the session cookie. A negative maxAge deletes it.
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   r.Header.Get("X-Forwarded-Proto") == "https", // set by an HTTPS proxy in front of this server
+		SameSite: http.SameSiteLaxMode,
 	})
+}
 
+// startSession stores the session on the server and sends its random token to the browser.
+func startSession(w http.ResponseWriter, r *http.Request, session *Session) {
+	now := time.Now()
+	session.Expires = now.Add(sessionLifetime)
+	token := rand.Text()
+
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	for t, s := range sessions {
+		if now.After(s.Expires) {
+			delete(sessions, t)
+		}
+	}
+	sessions[token] = session
+	setSessionCookie(w, r, token, int(sessionLifetime.Seconds()))
+}
+
+// findSession returns the session of the request cookie, or nil if there is none or it has expired.
+func findSession(r *http.Request) *Session {
+	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil {
-		return nil, fmt.Errorf("invalid token: %w", err)
+		return nil
 	}
-	if !token.Valid {
-		return nil, fmt.Errorf("token is not valid")
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	session := sessions[cookie.Value]
+	if session == nil || time.Now().After(session.Expires) {
+		return nil
 	}
-
-	vaultPW, err := crypto.Decrypt(claims.VaultPW, jwtSecretKey)
-	if err != nil {
-		return nil, fmt.Errorf("invalid token: %w", err)
-	}
-	claims.VaultPW = string(vaultPW)
-
-	return claims, nil
+	return session
 }
 
 // renderTemplate renders the specified template with the provided data.
@@ -178,77 +158,77 @@ func renderTemplate(w http.ResponseWriter, tmplName string, data interface{}) {
 	}
 }
 
-// isAuthenticated is a middleware that checks for a valid JWT token.
+// isAuthenticated is a middleware that checks for a valid session.
 func isAuthenticated(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		claims, err := parseJWT(r)
-		if err != nil {
-			log.Printf("Authentication failed: %v", err)
-			// Invalidate the cookie and redirect to login
-			http.SetCookie(w, &http.Cookie{
-				Name:     jwtCookieName,
-				Value:    "",
-				Path:     "/",
-				MaxAge:   -1,
-				HttpOnly: true,
-				Secure:   false, // Set to true in production
-				SameSite: http.SameSiteLaxMode,
-			})
+		session := findSession(r)
+		if session == nil {
 			http.Redirect(w, r, "/login?error="+url.QueryEscape("Please log in to access this page."), http.StatusSeeOther)
 			return
 		}
 
-		// Create a session object from claims
-		session := &Session{
-			Username:  claims.Username,
-			VaultPath: claims.VaultPath,
-			VaultPW:   []byte(claims.VaultPW),
+		if r.Method == http.MethodPost {
+			// Read the form before taking the lock, so a slow client cannot hold it
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "Invalid form.", http.StatusBadRequest)
+				return
+			}
+			storeMu.Lock()
+			defer storeMu.Unlock()
 		}
 
-		// Load user credentials from vault
-		loadedCreds, err := storage.LoadVault(session.VaultPath, session.VaultPW)
-		if err != nil {
-			log.Printf("Failed to load vault for user %s: %v", session.Username, err)
-			http.SetCookie(w, &http.Cookie{
-				Name:     jwtCookieName,
-				Value:    "",
-				Path:     "/",
-				MaxAge:   -1,
-				HttpOnly: true,
-				Secure:   false,
-				SameSite: http.SameSiteLaxMode,
-			})
-			http.Redirect(w, r, "/login?error="+url.QueryEscape("Vault load error. Please re-login."), http.StatusSeeOther)
-			return
-		}
-		session.UserCreds = loadedCreds
-
-		// Pass the session down to the handler by making it a parameter.
-		// We'll update handlers to accept the session directly.
-		r.Header.Set("X-Session-User", session.Username)
-		r.Header.Set("X-Session-VaultPath", session.VaultPath)
-		r.Header.Set("X-Session-VaultPW", string(session.VaultPW))
-
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionContextKey{}, session)))
 	})
 }
 
-// Helper function to retrieve session from headers set by the middleware
+// getSessionFromRequest returns the session set by the isAuthenticated middleware.
 func getSessionFromRequest(r *http.Request) *Session {
-	return &Session{
-		Username:  r.Header.Get("X-Session-User"),
-		VaultPath: r.Header.Get("X-Session-VaultPath"),
-		VaultPW:   []byte(r.Header.Get("X-Session-VaultPW")),
+	return r.Context().Value(sessionContextKey{}).(*Session)
+}
+
+// limitAttempts limits form submissions per client address, to slow down password guessing.
+// shortcut: clients behind one proxy share a limit, use the forwarded address if that becomes a problem.
+func limitAttempts(next http.HandlerFunc) http.HandlerFunc {
+	var mu sync.Mutex
+	var windowEnd time.Time
+	attempts := map[string]int{}
+
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			addr, _, _ := net.SplitHostPort(r.RemoteAddr)
+			mu.Lock()
+			if now := time.Now(); now.After(windowEnd) {
+				clear(attempts)
+				windowEnd = now.Add(time.Minute)
+			}
+			attempts[addr]++
+			blocked := attempts[addr] > maxAttemptsPerMinute
+			mu.Unlock()
+			if blocked {
+				http.Error(w, "Too many attempts. Please wait a minute and try again.", http.StatusTooManyRequests)
+				return
+			}
+		}
+		next(w, r)
 	}
 }
 
-// rootHandler redirects based on whether any users are registered
-func rootHandler(w http.ResponseWriter, r *http.Request) {
-	if allUsers.Number == 0 {
-		http.Redirect(w, r, "/register", http.StatusSeeOther)
-		return
-	}
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
+// protect applies the rules that every page needs.
+func protect(next http.Handler) http.Handler {
+	next = http.NewCrossOriginProtection().Handler(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Browsers must not keep pages that show passwords
+		w.Header().Set("Cache-Control", "no-store")
+
+		// Browsers share cookies between all ports of a host. Using 127.0.0.1 keeps ours away from other localhost apps.
+		if host, port, _ := net.SplitHostPort(r.Host); host == "localhost" {
+			http.Redirect(w, r, "//127.0.0.1:"+port+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+		next.ServeHTTP(w, r)
+	})
 }
 
 // entryHandler renders the entry page for user choice
@@ -270,6 +250,11 @@ func registerHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if len(username) > maxUsernameLength {
+			renderTemplate(w, "register", PageData{Error: fmt.Sprintf("Username must be at most %d characters long.", maxUsernameLength)})
+			return
+		}
+
 		if password != confirmPassword {
 			renderTemplate(w, "register", PageData{Error: "Passwords do not match."})
 			return
@@ -277,17 +262,6 @@ func registerHandler(w http.ResponseWriter, r *http.Request) {
 
 		if !util.PasswordStrength(password) {
 			renderTemplate(w, "register", PageData{Error: "Password must be at least 8 characters long and include uppercase, lowercase, a digit, and a special character."})
-			return
-		}
-
-		if allUsers == nil {
-			allUsers = &models.Users{Number: 0, Users: []models.User{}}
-		}
-
-		// Check for username uniqueness
-		if user, err := models.FindUser(username, allUsers); user != nil || err != nil {
-			log.Printf("Username conflict for %s: user=%v, err=%v", username, user, err)
-			renderTemplate(w, "register", PageData{Error: "Username already exists."})
 			return
 		}
 
@@ -303,15 +277,27 @@ func registerHandler(w http.ResponseWriter, r *http.Request) {
 		userVaultFileName := storage.GetVaultPath(username, "")
 		userVaultPath := filepath.Join(usersDir, userVaultFileName)
 
+		storeMu.Lock()
+		defer storeMu.Unlock()
+
 		// Create an empty vault for the new user
-		if err := storage.SaveVault(userVaultPath, []models.Credential{}, []byte(password)); err != nil {
+		if err := storage.CreateVault(userVaultPath, []byte(password)); errors.Is(err, fs.ErrExist) {
+			log.Printf("Registration refused for %q: %s already exists", username, userVaultPath)
+			renderTemplate(w, "register", PageData{Error: "Username already exists."})
+			return
+		} else if err != nil {
 			log.Printf("Error initializing vault for new user %s: %v", username, err)
 			renderTemplate(w, "register", PageData{Error: "Failed to initialize user vault. Please try again."})
 			return
 		}
 
 		// Add user to users list and save
-		if err := models.AddUser(username, string(hashedPassword), userVaultFileName, allUsersPath, allUsers); err != nil {
+		if err := models.AddUser(username, string(hashedPassword), userVaultFileName, allUsersPath); err != nil {
+			os.Remove(userVaultPath) // the empty vault created above
+			if errors.Is(err, models.ErrUserExists) {
+				renderTemplate(w, "register", PageData{Error: "Username already exists."})
+				return
+			}
 			log.Printf("Error saving new user %s: %v", username, err)
 			renderTemplate(w, "register", PageData{Error: "Failed to save user data."})
 			return
@@ -330,17 +316,23 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 		username := r.FormValue("username")
 		password := r.FormValue("password")
 
-		user, err := models.FindUser(username, allUsers)
 		log.Printf("Login attempt for user: %s", username)
-		if user == nil {
-			log.Printf("User %s not found: %v", username, err)
-			renderTemplate(w, "login", PageData{Error: "Invalid username or password."})
+		users, err := models.LoadUsers(allUsersPath)
+		if err != nil {
+			log.Printf("Failed to load users: %v", err)
+			renderTemplate(w, "login", PageData{Error: "Failed to load user data. Please try again."})
 			return
 		}
 
 		// Authenticate user credentials
-		if !auth.AuthenticateUser(username, password, allUsers) {
+		if !auth.AuthenticateUser(username, password, users) {
 			log.Printf("Authentication failed for user %s", username)
+			renderTemplate(w, "login", PageData{Error: "Invalid username or password."})
+			return
+		}
+
+		user, err := models.FindUser(username, users)
+		if err != nil || user == nil {
 			renderTemplate(w, "login", PageData{Error: "Invalid username or password."})
 			return
 		}
@@ -354,23 +346,7 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Generate and set JWT
-		tokenString, err := generateJWT(username, []byte(password), userVaultPath)
-		if err != nil {
-			log.Printf("Failed to generate JWT: %v", err)
-			renderTemplate(w, "login", PageData{Error: "Failed to create session. Please try again."})
-			return
-		}
-
-		http.SetCookie(w, &http.Cookie{
-			Name:     jwtCookieName,
-			Value:    tokenString,
-			Path:     "/",
-			HttpOnly: true,
-			Secure:   false,
-			SameSite: http.SameSiteLaxMode,
-			Expires:  time.Now().Add(24 * time.Hour),
-		})
+		startSession(w, r, &Session{Username: username, VaultPath: userVaultPath, VaultPW: []byte(password)})
 
 		log.Printf("User %s logged in successfully.", username)
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
@@ -390,15 +366,12 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 
 // logoutHandler clears the session and redirects to login.
 func logoutHandler(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     jwtCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   false,
-		SameSite: http.SameSiteLaxMode,
-	})
+	if cookie, err := r.Cookie(sessionCookieName); err == nil {
+		sessionsMu.Lock()
+		delete(sessions, cookie.Value)
+		sessionsMu.Unlock()
+	}
+	setSessionCookie(w, r, "", -1)
 
 	log.Printf("User logged out.")
 	http.Redirect(w, r, "/login?message="+url.QueryEscape("Logged out successfully."), http.StatusSeeOther)
@@ -406,7 +379,7 @@ func logoutHandler(w http.ResponseWriter, r *http.Request) {
 
 // dashboardHandler renders the dashboard with the list of credentials for the current user.
 func dashboardHandler(w http.ResponseWriter, r *http.Request) {
-	session := getSessionFromRequest(r) // Get session from headers
+	session := getSessionFromRequest(r)
 	creds, err := storage.LoadVault(session.VaultPath, session.VaultPW)
 	if err != nil {
 		log.Printf("Dashboard handler failed to load vault for user %s: %v", session.Username, err)
@@ -676,15 +649,14 @@ func openbrowser(url string) error {
 	return err
 }
 
-func main() {
-	// Set up the router and routes
+// newHandler sets up the router and routes.
+func newHandler() http.Handler {
 	router := mux.NewRouter()
 
 	router.HandleFunc("/", entryHandler)      // Show entry page
 	router.HandleFunc("/entry", entryHandler) // Alternative route
-	router.HandleFunc("/", rootHandler)
-	router.HandleFunc("/register", registerHandler)
-	router.HandleFunc("/login", loginHandler)
+	router.HandleFunc("/register", limitAttempts(registerHandler))
+	router.HandleFunc("/login", limitAttempts(loginHandler))
 	router.HandleFunc("/logout", logoutHandler).Methods("POST")
 
 	authenticatedRouter := router.PathPrefix("/").Subrouter()
@@ -696,9 +668,25 @@ func main() {
 	authenticatedRouter.HandleFunc("/confirm-delete/{site}", confirmDeleteHandler)
 	authenticatedRouter.HandleFunc("/delete", deleteHandler).Methods("POST")
 	authenticatedRouter.HandleFunc("/api/creds", apiList).Methods("GET")
+	return protect(router)
+}
+
+func main() {
+	// Only this computer can connect, unless LISTEN_HOST says otherwise (the Docker image needs that)
+	host := os.Getenv("LISTEN_HOST")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	server := &http.Server{
+		Addr:         net.JoinHostPort(host, "8080"),
+		Handler:      newHandler(),
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  time.Minute,
+	}
 	go func() {
-		log.Println("Server running at http://localhost:8080")
-		if err := http.ListenAndServe(":8080", router); err != nil && err != http.ErrServerClosed {
+		log.Println("Server running at http://127.0.0.1:8080")
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("Server failed to start: %v", err)
 		}
 	}()
@@ -708,7 +696,7 @@ func main() {
 
 	// Automatically open the web browser to the correct URL
 	log.Println("Attempting to open browser...")
-	if err := open.Start("http://localhost:8080"); err != nil {
+	if err := open.Start("http://127.0.0.1:8080"); err != nil {
 		log.Printf("Failed to open browser: %v", err)
 	}
 
